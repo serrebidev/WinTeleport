@@ -3,6 +3,8 @@
 Provides keyboard commands to move the focused window between Windows 10/11 virtual desktops.
 """
 
+from __future__ import annotations
+
 import functools
 import os
 import sys
@@ -27,9 +29,57 @@ _PYVDA_PATH = os.path.join(_ADDON_PATH, "pyvdaRepo")
 if _PYVDA_PATH not in sys.path:
 	sys.path.insert(0, _PYVDA_PATH)
 
-from pyvda import AppView, VirtualDesktop, get_virtual_desktops
-from pyvda.com_defns import CLSID_IVirtualDesktopManager, IVirtualDesktopManager
-import pyvda.utils
+# pyvda builds Windows Shell COM managers at import time. Early in NVDA startup
+# (for example when NVDA launches at sign-in, before the shell is ready),
+# CLSID_ImmersiveShell can report "class not registered" and the import raises.
+# Importing eagerly here would latch that failure for the whole NVDA session,
+# leaving the add-on disabled even after the shell becomes available moments
+# later. Instead load pyvda lazily on first use and allow later retries, so the
+# add-on recovers on its own once the shell is ready.
+AppView = None
+VirtualDesktop = None
+get_virtual_desktops = None
+CLSID_IVirtualDesktopManager = None
+IVirtualDesktopManager = None
+_pyvdaUtils = None
+_pyvdaLoaded = False
+
+
+def _loadPyvda() -> bool:
+	"""Import pyvda and build its COM managers, caching them on success.
+
+	Returns True once virtual desktop support is available. Safe to call
+	repeatedly: a failure (such as the shell not being ready yet) is not
+	cached, so a later call can still succeed.
+	"""
+	global AppView, VirtualDesktop, get_virtual_desktops
+	global CLSID_IVirtualDesktopManager, IVirtualDesktopManager
+	global _pyvdaUtils, _pyvdaLoaded
+	if _pyvdaLoaded:
+		return True
+	try:
+		from pyvda import (
+			AppView as appView,
+			VirtualDesktop as virtualDesktop,
+			get_virtual_desktops as getVirtualDesktops,
+		)
+		from pyvda.com_defns import (
+			CLSID_IVirtualDesktopManager as vdManagerClsid,
+			IVirtualDesktopManager as vdManagerInterface,
+		)
+		import pyvda.utils as pyvdaUtils
+	except (ImportError, NotImplementedError, OSError) as e:
+		log.debugWarning("WinTeleport: virtual desktop support not ready yet: %s", e)
+		return False
+	AppView = appView
+	VirtualDesktop = virtualDesktop
+	get_virtual_desktops = getVirtualDesktops
+	CLSID_IVirtualDesktopManager = vdManagerClsid
+	IVirtualDesktopManager = vdManagerInterface
+	_pyvdaUtils = pyvdaUtils
+	_pyvdaLoaded = True
+	log.debug("WinTeleport: virtual desktop support initialised")
+	return True
 
 
 def _hresultFromWin32(code: int) -> int:
@@ -109,11 +159,21 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def _reinitializePyvda(self) -> None:
 		"""Reinitialize pyvda's COM managers after connection loss."""
 		log.debug("Reinitializing pyvda COM managers")
-		newManagers = pyvda.utils.Managers()
-		# Update the reference in pyvda.pyvda module as well
-		if hasattr(pyvda, "pyvda") and hasattr(pyvda.pyvda, "managers"):
-			pyvda.pyvda.managers = newManagers
+		if not _loadPyvda():
+			return
+		newManagers = _pyvdaUtils.Managers()
+		# Update the reference in the pyvda.pyvda module as well
+		import pyvda.pyvda
+		pyvda.pyvda.managers = newManagers
 		self._vdManager = None
+
+	def _ensureAvailable(self) -> bool:
+		"""Ensure pyvda is loaded. Returns True if virtual desktop support is usable."""
+		if _loadPyvda():
+			return True
+		# Translators: Message when virtual desktop support could not be loaded.
+		ui.message(_("Virtual desktop support is not available on this system"))
+		return False
 
 	def _getVirtualDesktopManager(self) -> IVirtualDesktopManager:
 		"""Get or create a cached IVirtualDesktopManager instance."""
@@ -207,6 +267,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	@_withComRetry
 	def _reportCurrentDesktop(self) -> None:
 		"""Report the current virtual desktop name and number."""
+		if not self._ensureAvailable():
+			return
 		currentDesktop = VirtualDesktop.current()
 		desktopCount = len(get_virtual_desktops())
 		name = _getDesktopDisplayName(currentDesktop)
@@ -231,6 +293,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	@_withComRetry
 	def _moveToAdjacentDesktop(self, direction: int, followWindow: bool) -> None:
 		"""Move the focused window to an adjacent desktop."""
+		if not self._ensureAvailable():
+			return
 		hwnd = _getForegroundWindowHandle()
 		if not hwnd:
 			# Translators: Error message when no window is focused.
@@ -264,6 +328,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	@_withComRetry
 	def _moveToDesktopNumber(self, number: int, followWindow: bool) -> None:
 		"""Move the focused window to a specific desktop number."""
+		if not self._ensureAvailable():
+			return
 		hwnd = _getForegroundWindowHandle()
 		if not hwnd:
 			# Translators: Error message when no window is focused.
