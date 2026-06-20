@@ -68,7 +68,7 @@ def _loadPyvda() -> bool:
 			IVirtualDesktopManager as vdManagerInterface,
 		)
 		import pyvda.utils as pyvdaUtils
-	except (ImportError, NotImplementedError, OSError) as e:
+	except (ImportError, NotImplementedError, OSError, COMError) as e:
 		log.debugWarning("WinTeleport: virtual desktop support not ready yet: %s", e)
 		return False
 	AppView = appView
